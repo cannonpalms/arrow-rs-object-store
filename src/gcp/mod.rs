@@ -42,8 +42,8 @@ use crate::gcp::credential::GCSAuthorizer;
 use crate::signer::Signer;
 use crate::{
     multipart::PartId, path::Path, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload,
-    ObjectMeta, ObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
-    UploadPart,
+    ObjectMeta, ObjectStore, PutMultipartMode, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, Result, UploadPart,
 };
 use async_trait::async_trait;
 use client::GoogleCloudStorageClient;
@@ -112,6 +112,7 @@ struct UploadState {
     path: Path,
     multipart_id: MultipartId,
     parts: Parts,
+    mode: PutMultipartMode,
 }
 
 #[async_trait]
@@ -135,7 +136,12 @@ impl MultipartUpload for GCSMultipartUpload {
 
         self.state
             .client
-            .multipart_complete(&self.state.path, &self.state.multipart_id, parts)
+            .multipart_complete(
+                &self.state.path,
+                &self.state.multipart_id,
+                parts,
+                self.state.mode,
+            )
             .await
     }
 
@@ -163,6 +169,7 @@ impl ObjectStore for GoogleCloudStorage {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
+        let mode = opts.mode;
         let upload_id = self.client.multipart_initiate(location, opts).await?;
 
         Ok(Box::new(GCSMultipartUpload {
@@ -172,6 +179,7 @@ impl ObjectStore for GoogleCloudStorage {
                 path: location.clone(),
                 multipart_id: upload_id.clone(),
                 parts: Default::default(),
+                mode,
             }),
         }))
     }
@@ -233,7 +241,9 @@ impl MultipartStore for GoogleCloudStorage {
         id: &MultipartId,
         parts: Vec<PartId>,
     ) -> Result<PutResult> {
-        self.client.multipart_complete(path, id, parts).await
+        self.client
+            .multipart_complete(path, id, parts, PutMultipartMode::Overwrite)
+            .await
     }
 
     async fn abort_multipart(&self, path: &Path, id: &MultipartId) -> Result<()> {
@@ -317,6 +327,8 @@ mod test {
             put_opts(&integration, true).await;
             // Fake GCS server doesn't currently support attributes
             put_get_attributes(&integration).await;
+            // GCS requires all but the final part be at least 5MB
+            multipart_create_mode(&integration, 5 * 1024 * 1024).await;
         }
     }
 

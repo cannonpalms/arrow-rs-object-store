@@ -346,6 +346,7 @@ mod tests {
         // Azurite doesn't support attributes properly
         if !integration.client.config().is_emulator {
             put_get_attributes(&integration).await;
+            multipart_create_mode(&integration, 1024).await;
         }
     }
 

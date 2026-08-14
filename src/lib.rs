@@ -627,6 +627,14 @@ pub trait ObjectStore: std::fmt::Display + Send + Sync + Debug + 'static {
     /// typically require multiple separate requests. See [`MultipartUpload`] for more information
     ///
     /// For more advanced multipart uploads see [`MultipartStore`](multipart::MultipartStore)
+    ///
+    /// # Implementing this method
+    ///
+    /// Unlike [`PutMultipartOptions::tags`], which may be ignored, an implementation that
+    /// cannot enforce [`PutMultipartOptions::mode`] must reject it with
+    /// [`Error::NotSupported`] or [`Error::NotImplemented`] -- preferably here, before any
+    /// part has been uploaded, rather than at completion. Silently overwriting leaves the
+    /// caller believing in a fence that does not exist.
     async fn put_multipart_opts(
         &self,
         location: &Path,
@@ -1145,6 +1153,29 @@ pub enum PutMode {
     Update(UpdateVersion),
 }
 
+/// Configure preconditions for the completion of a multipart upload
+///
+/// Unlike [`PutMode`] this is evaluated when the upload is *completed*, as that is the
+/// point at which the object becomes visible. It is however supplied when the upload is
+/// *created*, so that [`WriteMultipart::finish`] and [`MultipartUpload::complete`] need
+/// not take additional arguments.
+///
+/// [`WriteMultipart::finish`]: crate::upload::WriteMultipart::finish
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Default)]
+pub enum PutMultipartMode {
+    /// Complete the upload, overwriting any object present at the provided path
+    #[default]
+    Overwrite,
+    /// Complete the upload only if no object exists at the provided path, returning
+    /// [`Error::AlreadyExists`] otherwise
+    ///
+    /// Implementations that cannot enforce this precondition must return
+    /// [`Error::NotSupported`] or [`Error::NotImplemented`] rather than silently
+    /// overwriting -- a fence the caller believes in but that is not enforced is worse
+    /// than no fence at all.
+    Create,
+}
+
 /// Uniquely identifies a version of an object to update
 ///
 /// Stores will use differing combinations of `e_tag` and `version` to provide conditional
@@ -1245,6 +1276,10 @@ pub type PutMultipartOpts = PutMultipartOptions;
 /// Options for [`ObjectStore::put_multipart_opts`]
 #[derive(Debug, Clone, Default)]
 pub struct PutMultipartOptions {
+    /// Configure the precondition applied when the upload is completed
+    ///
+    /// Defaults to [`PutMultipartMode::Overwrite`]
+    pub mode: PutMultipartMode,
     /// Provide a [`TagSet`] for this object
     ///
     /// Implementations that don't support object tagging should ignore this
@@ -1265,16 +1300,27 @@ pub struct PutMultipartOptions {
 impl PartialEq<Self> for PutMultipartOptions {
     fn eq(&self, other: &Self) -> bool {
         let Self {
+            mode,
             tags,
             attributes,
             extensions: _,
         } = self;
         let Self {
+            mode: other_mode,
             tags: other_tags,
             attributes: other_attributes,
             extensions: _,
         } = other;
-        (tags == other_tags) && (attributes == other_attributes)
+        (mode == other_mode) && (tags == other_tags) && (attributes == other_attributes)
+    }
+}
+
+impl From<PutMultipartMode> for PutMultipartOptions {
+    fn from(mode: PutMultipartMode) -> Self {
+        Self {
+            mode,
+            ..Default::default()
+        }
     }
 }
 

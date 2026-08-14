@@ -30,8 +30,8 @@ use crate::multipart::{MultipartStore, PartId};
 use crate::util::InvalidGetRange;
 use crate::{
     path::Path, Attributes, GetRange, GetResult, GetResultPayload, ListResult, MultipartId,
-    MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutResult,
-    Result, UpdateVersion, UploadPart,
+    MultipartUpload, ObjectMeta, ObjectStore, PutMode, PutMultipartMode, PutMultipartOptions,
+    PutOptions, PutResult, Result, UpdateVersion, UploadPart,
 };
 use crate::{GetOptions, PutPayload};
 
@@ -229,6 +229,7 @@ impl ObjectStore for InMemory {
         Ok(Box::new(InMemoryUpload {
             location: location.clone(),
             attributes: opts.attributes,
+            mode: opts.mode,
             parts: vec![],
             storage: Arc::clone(&self.storage),
         }))
@@ -501,6 +502,7 @@ impl InMemory {
 struct InMemoryUpload {
     location: Path,
     attributes: Attributes,
+    mode: PutMultipartMode,
     parts: Vec<PutPayload>,
     storage: Arc<RwLock<Storage>>,
 }
@@ -517,11 +519,17 @@ impl MultipartUpload for InMemoryUpload {
         let mut buf = Vec::with_capacity(cap);
         let parts = self.parts.iter().flatten();
         parts.for_each(|x| buf.extend_from_slice(x));
-        let etag = self.storage.write().insert(
-            &self.location,
-            buf.into(),
-            std::mem::take(&mut self.attributes),
-        );
+
+        let attributes = std::mem::take(&mut self.attributes);
+        let mut storage = self.storage.write();
+        let etag = storage.next_etag;
+        let entry = Entry::new(buf.into(), Utc::now(), etag, attributes);
+
+        match self.mode {
+            PutMultipartMode::Overwrite => storage.overwrite(&self.location, entry),
+            PutMultipartMode::Create => storage.create(&self.location, entry)?,
+        }
+        storage.next_etag += 1;
 
         Ok(PutResult {
             e_tag: Some(etag.to_string()),
@@ -554,6 +562,7 @@ mod tests {
         put_opts(&integration, true).await;
         multipart(&integration, &integration).await;
         put_get_attributes(&integration).await;
+        multipart_create_mode(&integration, 1024).await;
     }
 
     #[tokio::test]

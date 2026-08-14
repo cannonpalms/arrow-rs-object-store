@@ -29,7 +29,8 @@ use crate::multipart::PartId;
 use crate::util::{deserialize_rfc1123, GetRange};
 use crate::{
     Attribute, Attributes, ClientOptions, GetOptions, ListResult, ObjectMeta, Path, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, RetryConfig, TagSet,
+    PutMultipartMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, RetryConfig,
+    TagSet,
 };
 use async_trait::async_trait;
 use base64::prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
@@ -602,6 +603,7 @@ impl AzureClient {
         opts: PutMultipartOptions,
     ) -> Result<PutResult> {
         let PutMultipartOptions {
+            mode,
             tags,
             attributes,
             extensions,
@@ -613,15 +615,34 @@ impl AzureClient {
             .collect();
 
         let payload = BlockList { blocks }.to_xml().into();
-        let response = self
+        let builder = self
             .put_request(path, payload)
             .with_attributes(attributes)
             .with_tags(tags)
             .with_extensions(extensions)
-            .query(&[("comp", "blocklist")])
-            .idempotent(true)
-            .send()
-            .await?;
+            .query(&[("comp", "blocklist")]);
+
+        // Retrying a Put Block List that already succeeded would fail its own precondition,
+        // so only the unconditional form may be replayed
+        let builder = match mode {
+            PutMultipartMode::Overwrite => builder.idempotent(true),
+            PutMultipartMode::Create => builder.header(&IF_NONE_MATCH, "*"),
+        };
+
+        let response = match (mode, builder.send().await) {
+            // Azure reports a failed `If-None-Match: *` as 409, but map 412 as well so that
+            // gateways and emulators returning the more conventional status behave the same
+            (
+                PutMultipartMode::Create,
+                Err(e @ (crate::Error::Precondition { .. } | crate::Error::AlreadyExists { .. })),
+            ) => {
+                return Err(crate::Error::AlreadyExists {
+                    path: path.to_string(),
+                    source: Box::new(e),
+                })
+            }
+            (_, r) => r?,
+        };
 
         Ok(get_put_result(response.headers(), VERSION_HEADER)
             .map_err(|source| Error::Metadata { source })?)

@@ -636,6 +636,8 @@ impl S3Client {
         opts: PutMultipartOptions,
     ) -> Result<MultipartId> {
         let PutMultipartOptions {
+            // Applied by `complete_multipart`, as that is when the object becomes visible
+            mode: _,
             tags,
             attributes,
             extensions,

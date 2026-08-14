@@ -290,4 +290,18 @@ mod tests {
         rename_and_copy(&integration).await;
         copy_if_not_exists(&integration).await;
     }
+
+    /// The HTTP/WebDAV store has no multipart support at all, so a create fence must be
+    /// refused rather than falling through to an ordinary overwriting write
+    #[tokio::test]
+    async fn http_multipart_create_mode_unsupported() {
+        let options = ClientOptions::new().with_allow_http(true);
+        let integration = HttpBuilder::new()
+            .with_url("http://localhost:1")
+            .with_client_options(options)
+            .build()
+            .unwrap();
+
+        multipart_create_mode_unsupported(&integration).await;
+    }
 }
