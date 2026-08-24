@@ -38,8 +38,8 @@ use crate::{
     path::{absolute_path_to_url, Path},
     util::InvalidGetRange,
     Attributes, GetOptions, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
-    ObjectStore, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
-    UploadPart,
+    ObjectStore, PutMode, PutMultipartMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    Result, UploadPart,
 };
 
 /// A specialized `Error` for filesystem object store-related errors
@@ -397,7 +397,7 @@ impl ObjectStore for LocalFileSystem {
 
         let dest = self.path_to_filesystem(location)?;
         let (file, src) = new_staged_upload(&dest)?;
-        Ok(Box::new(LocalUpload::new(src, dest, file)))
+        Ok(Box::new(LocalUpload::new(src, dest, file, opts.mode)))
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> Result<GetResult> {
@@ -766,14 +766,16 @@ struct LocalUpload {
 struct UploadState {
     dest: PathBuf,
     file: Mutex<File>,
+    mode: PutMultipartMode,
 }
 
 impl LocalUpload {
-    pub(crate) fn new(src: PathBuf, dest: PathBuf, file: File) -> Self {
+    pub(crate) fn new(src: PathBuf, dest: PathBuf, file: File, mode: PutMultipartMode) -> Self {
         Self {
             state: Arc::new(UploadState {
                 dest,
                 file: Mutex::new(file),
+                mode,
             }),
             src: Some(src),
             offset: 0,
@@ -806,12 +808,32 @@ impl MultipartUpload for LocalUpload {
 
     async fn complete(&mut self) -> Result<PutResult> {
         let src = self.src.take().ok_or(Error::Aborted)?;
+        let staged = src.clone();
         let s = Arc::clone(&self.state);
-        maybe_spawn_blocking(move || {
+        let res = maybe_spawn_blocking(move || {
             // Ensure no inflight writes
             let file = s.file.lock();
-            std::fs::rename(&src, &s.dest)
-                .map_err(|source| Error::UnableToRenameFile { source })?;
+            match s.mode {
+                PutMultipartMode::Overwrite => std::fs::rename(&src, &s.dest)
+                    .map_err(|source| Error::UnableToRenameFile { source })?,
+                // `rename` clobbers, so publish via `hard_link`, which fails if the
+                // destination exists. This mirrors `put_opts` with `PutMode::Create`.
+                PutMultipartMode::Create => match std::fs::hard_link(&src, &s.dest) {
+                    Ok(_) => {
+                        let _ = std::fs::remove_file(&src); // Attempt to cleanup
+                    }
+                    Err(source) => {
+                        return Err(match source.kind() {
+                            ErrorKind::AlreadyExists => Error::AlreadyExists {
+                                path: s.dest.to_string_lossy().to_string(),
+                                source,
+                            },
+                            _ => Error::UnableToRenameFile { source },
+                        }
+                        .into());
+                    }
+                },
+            }
             let metadata = file.metadata().map_err(|e| Error::Metadata {
                 source: e.into(),
                 path: src.to_string_lossy().to_string(),
@@ -822,7 +844,16 @@ impl MultipartUpload for LocalUpload {
                 version: None,
             })
         })
-        .await
+        .await;
+
+        // A surviving staged file means the upload never published, so hand it back for
+        // `abort`/`Drop` to remove. Otherwise `abort` fails with `Aborted` and
+        // `WriteMultipart::finish` reports that instead of the error that actually occurred.
+        if res.is_err() && staged.exists() {
+            self.src = Some(staged);
+        }
+
+        res
     }
 
     async fn abort(&mut self) -> Result<()> {
@@ -1108,6 +1139,33 @@ mod tests {
         copy_rename_nonexistent_object(&integration).await;
         stream_get(&integration).await;
         put_opts(&integration, false).await;
+        multipart_create_mode(&integration, 1024).await;
+    }
+
+    /// A fenced-off upload must not leave its staging file behind. Staging files are
+    /// invisible to `list`, so a leak would otherwise go unnoticed until the disk filled.
+    #[tokio::test]
+    async fn multipart_create_mode_cleans_up_staging_file() {
+        let root = TempDir::new().unwrap();
+        let integration = LocalFileSystem::new_with_prefix(root.path()).unwrap();
+        let path = Path::from("staged");
+
+        for _ in 0..2 {
+            let mut upload = integration
+                .put_multipart_opts(&path, PutMultipartMode::Create.into())
+                .await
+                .unwrap();
+            upload.put_part("data".into()).await.unwrap();
+            let _ = upload.complete().await;
+        }
+
+        let staged: Vec<_> = fs::read_dir(root.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains('#'))
+            .collect();
+
+        assert!(staged.is_empty(), "leaked staging files: {staged:?}");
     }
 
     #[test]

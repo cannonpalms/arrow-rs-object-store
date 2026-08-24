@@ -29,7 +29,7 @@ use crate::multipart::MultipartStore;
 use crate::path::Path;
 use crate::{
     Attribute, Attributes, DynObjectStore, Error, GetOptions, GetRange, MultipartUpload,
-    ObjectStore, PutMode, PutPayload, UpdateVersion, WriteMultipart,
+    ObjectStore, PutMode, PutMultipartMode, PutPayload, UpdateVersion, WriteMultipart,
 };
 use bytes::Bytes;
 use futures::stream::FuturesUnordered;
@@ -1232,6 +1232,70 @@ pub async fn multipart_out_of_order(storage: &dyn ObjectStore) {
     let result = storage.get(&path).await.unwrap();
     let bytes = result.bytes().await.unwrap();
     assert_eq!(bytes, full);
+}
+
+/// Tests [`PutMultipartMode::Create`] against a store that supports it
+///
+/// `chunk_size` must be at least the store's minimum part size, as the fence is only
+/// exercised by a genuine multipart completion.
+pub async fn multipart_create_mode(storage: &dyn ObjectStore, chunk_size: usize) {
+    let path = Path::from("test_multipart_create_mode");
+    let _ = storage.delete(&path).await;
+
+    let first = std::iter::repeat(b'1').take(chunk_size).collect::<Bytes>();
+    let second = std::iter::repeat(b'2').take(chunk_size).collect::<Bytes>();
+
+    let create = || async {
+        let mut upload = storage
+            .put_multipart_opts(&path, PutMultipartMode::Create.into())
+            .await?;
+        upload.put_part(first.clone().into()).await?;
+        upload.complete().await
+    };
+
+    create().await.unwrap();
+    let bytes = storage.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(bytes, first);
+
+    // The fence must hold and leave the original untouched
+    let err = create().await.unwrap_err();
+    assert!(matches!(err, Error::AlreadyExists { .. }), "{err}");
+    let bytes = storage.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(bytes, first);
+
+    // The same collision must surface through `WriteMultipart`, whose `finish` aborts the
+    // upload on error and so can mask the real cause
+    let upload = storage
+        .put_multipart_opts(&path, PutMultipartMode::Create.into())
+        .await
+        .unwrap();
+    let mut write = WriteMultipart::new_with_chunk_size(upload, chunk_size);
+    write.write(&first);
+    let err = write.finish().await.unwrap_err();
+    assert!(matches!(err, Error::AlreadyExists { .. }), "{err}");
+
+    // The default mode still overwrites
+    let mut upload = storage.put_multipart(&path).await.unwrap();
+    upload.put_part(second.clone().into()).await.unwrap();
+    upload.complete().await.unwrap();
+    let bytes = storage.get(&path).await.unwrap().bytes().await.unwrap();
+    assert_eq!(bytes, second);
+
+    storage.delete(&path).await.unwrap();
+}
+
+/// Tests that a store unable to enforce [`PutMultipartMode::Create`] rejects it outright
+pub async fn multipart_create_mode_unsupported(storage: &dyn ObjectStore) {
+    let path = Path::from("test_multipart_create_mode_unsupported");
+    let err = storage
+        .put_multipart_opts(&path, PutMultipartMode::Create.into())
+        .await
+        .expect_err("expected create mode to be rejected");
+
+    assert!(
+        matches!(err, Error::NotImplemented | Error::NotSupported { .. }),
+        "{err}"
+    );
 }
 
 /// Tests [`PaginatedListStore`]

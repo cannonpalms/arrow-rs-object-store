@@ -32,8 +32,8 @@ use crate::multipart::PartId;
 use crate::path::Path;
 use crate::util::hex_encode;
 use crate::{
-    Attribute, Attributes, ClientOptions, GetOptions, MultipartId, PutMode, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult, Result, RetryConfig,
+    Attribute, Attributes, ClientOptions, GetOptions, MultipartId, PutMode, PutMultipartMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result, RetryConfig,
 };
 use async_trait::async_trait;
 use base64::prelude::BASE64_STANDARD;
@@ -448,6 +448,8 @@ impl GoogleCloudStorageClient {
         opts: PutMultipartOptions,
     ) -> Result<MultipartId> {
         let PutMultipartOptions {
+            // Applied by `multipart_complete`, as that is when the object becomes visible
+            mode: _,
             // not supported by GCP
             tags: _,
             attributes,
@@ -506,13 +508,20 @@ impl GoogleCloudStorageClient {
         path: &Path,
         multipart_id: &MultipartId,
         completed_parts: Vec<PartId>,
+        mode: PutMultipartMode,
     ) -> Result<PutResult> {
         if completed_parts.is_empty() {
             // GCS doesn't allow empty multipart uploads, so fallback to regular upload.
+            // The fence has to be carried across so the fallback is not a way to bypass it.
             self.multipart_cleanup(path, multipart_id).await?;
-            let result = self
-                .put(path, PutPayload::new(), Default::default())
-                .await?;
+            let opts = PutOptions {
+                mode: match mode {
+                    PutMultipartMode::Overwrite => PutMode::Overwrite,
+                    PutMultipartMode::Create => PutMode::Create,
+                },
+                ..Default::default()
+            };
+            let result = self.put(path, PutPayload::new(), opts).await?;
             return Ok(result);
         }
 
@@ -529,17 +538,33 @@ impl GoogleCloudStorageClient {
             // https://github.com/tafia/quick-xml/issues/350
             .replace("&quot;", "\"");
 
-        let response = self
+        let mut builder = self
             .client
             .request(Method::POST, &url)
             .with_bearer_auth(credential.as_deref())
             .query(&[("uploadId", upload_id)])
-            .body(data)
+            .body(data);
+
+        if let PutMultipartMode::Create = mode {
+            builder = builder.header(&VERSION_MATCH, "0");
+        }
+
+        let response = builder
             .retryable(&self.config.retry_config)
-            .idempotent(true)
+            // Retrying a completion that already succeeded would fail its own precondition,
+            // so only the unconditional form may be replayed
+            .idempotent(matches!(mode, PutMultipartMode::Overwrite))
             .send()
             .await
-            .map_err(|source| Error::CompleteMultipartRequest { source })?;
+            .map_err(|source| match (mode, source.status()) {
+                (PutMultipartMode::Create, Some(StatusCode::PRECONDITION_FAILED)) => {
+                    crate::Error::AlreadyExists {
+                        path: path.to_string(),
+                        source: Box::new(source),
+                    }
+                }
+                _ => Error::CompleteMultipartRequest { source }.into(),
+            })?;
 
         let version = get_version(response.headers(), VERSION_HEADER)
             .map_err(|source| Error::Metadata { source })?;

@@ -45,8 +45,8 @@ use crate::signer::Signer;
 use crate::util::STRICT_ENCODE_SET;
 use crate::{
     Error, GetOptions, GetResult, ListResult, MultipartId, MultipartUpload, ObjectMeta,
-    ObjectStore, Path, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result,
-    UploadPart,
+    ObjectStore, Path, PutMode, PutMultipartMode, PutMultipartOptions, PutOptions, PutPayload,
+    PutResult, Result, UploadPart,
 };
 
 static TAGS_HEADER: HeaderName = HeaderName::from_static("x-amz-tagging");
@@ -247,6 +247,19 @@ impl ObjectStore for AmazonS3 {
         location: &Path,
         opts: PutMultipartOptions,
     ) -> Result<Box<dyn MultipartUpload>> {
+        let mode = opts.mode;
+
+        // Fail before any parts are uploaded rather than at completion. Mirrors the gate
+        // `put_opts` applies to `PutMode::Create`: `Disabled` means the store has no
+        // conditional-write support to build on, and the DynamoDB commit protocol has no
+        // hook into CompleteMultipartUpload.
+        if let PutMultipartMode::Create = mode {
+            match &self.client.config.conditional_put {
+                S3ConditionalPut::ETagMatch => {}
+                _ => return Err(Error::NotImplemented),
+            }
+        }
+
         let upload_id = self.client.create_multipart(location, opts).await?;
 
         Ok(Box::new(S3MultiPartUpload {
@@ -256,6 +269,7 @@ impl ObjectStore for AmazonS3 {
                 location: location.clone(),
                 upload_id: upload_id.clone(),
                 parts: Default::default(),
+                mode,
             }),
         }))
     }
@@ -406,6 +420,7 @@ struct UploadState {
     location: Path,
     upload_id: String,
     client: Arc<S3Client>,
+    mode: PutMultipartMode,
 }
 
 #[async_trait]
@@ -432,15 +447,30 @@ impl MultipartUpload for S3MultiPartUpload {
     async fn complete(&mut self) -> Result<PutResult> {
         let parts = self.state.parts.finish(self.part_idx)?;
 
-        self.state
+        let res = self
+            .state
             .client
             .complete_multipart(
                 &self.state.location,
                 &self.state.upload_id,
                 parts,
-                CompleteMultipartMode::Overwrite,
+                match self.state.mode {
+                    PutMultipartMode::Overwrite => CompleteMultipartMode::Overwrite,
+                    PutMultipartMode::Create => CompleteMultipartMode::Create,
+                },
             )
-            .await
+            .await;
+
+        match (self.state.mode, res) {
+            // S3 reports a failed `If-None-Match: *` as 412, which surfaces as `Precondition`
+            (PutMultipartMode::Create, Err(e @ Error::Precondition { .. })) => {
+                Err(Error::AlreadyExists {
+                    path: self.state.location.to_string(),
+                    source: Box::new(e),
+                })
+            }
+            (_, r) => r,
+        }
     }
 
     async fn abort(&mut self) -> Result<()> {
@@ -522,6 +552,30 @@ mod tests {
     use http::HeaderMap;
 
     const NON_EXISTENT_NAME: &str = "nonexistentname";
+
+    /// Without conditional put support there is no precondition to hang the fence on, so
+    /// the request must be refused before any part is uploaded rather than quietly
+    /// degrading to an overwrite.
+    #[tokio::test]
+    #[allow(deprecated)]
+    async fn s3_multipart_create_mode_requires_conditional_put() {
+        let unsupported = [
+            S3ConditionalPut::Disabled,
+            S3ConditionalPut::Dynamo(DynamoCommit::new("table".into())),
+        ];
+        for put in unsupported {
+            let integration = AmazonS3Builder::new()
+                .with_region("us-east-1")
+                .with_bucket_name("bucket")
+                .with_access_key_id("key")
+                .with_secret_access_key("secret")
+                .with_conditional_put(put)
+                .build()
+                .unwrap();
+
+            multipart_create_mode_unsupported(&integration).await;
+        }
+    }
 
     #[tokio::test]
     async fn write_multipart_file_with_signature() {
@@ -629,6 +683,8 @@ mod tests {
         }
         if test_conditional_put {
             put_opts(&integration, true).await;
+            // S3 requires all but the final part be at least 5MB
+            multipart_create_mode(&integration, 5 * 1024 * 1024).await;
         }
 
         // run integration test with unsigned payload enabled
